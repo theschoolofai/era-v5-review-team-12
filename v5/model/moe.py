@@ -127,6 +127,8 @@ class MoEConfig:
 class MoERouter(nn.Module):
     def __init__(self, cfg: MoEConfig):
         super().__init__()
+        if not 1 <= cfg.top_k <= cfg.num_experts:                               # review R-T12: top_k > E only failed deep inside torch.topk at the first forward
+            raise ValueError(f"top_k must be in [1, num_experts]; got top_k={cfg.top_k}, num_experts={cfg.num_experts}")
         self.cfg = cfg
         E = cfg.num_experts
         self.gate = nn.Linear(cfg.d_model, E, bias=False)
@@ -150,6 +152,10 @@ class MoERouter(nn.Module):
         keep [B, T] bool (red-team L5): masked positions (padding, skipped documents) are left out of the balance loss and of the load counts; they are still routed."""
         B, T, _ = x.shape
         E, K = self.cfg.num_experts, self.cfg.top_k
+        if B * T == 0:                                                          # review R-T12: T == 0 raised ZeroDivisionError, B == 0 gave a NaN balance loss
+            z = x.new_zeros((), dtype=torch.float32)
+            self.last_metrics = {"balance_loss": z, "z_loss": z, "max_load_frac": z}
+            return (torch.empty(B, T, K, dtype=torch.long, device=x.device), torch.empty(B, T, K, dtype=torch.float32, device=x.device), z)
         with torch.autocast(device_type=x.device.type, enabled=False):          # fp32 router matmul (R03 S1)
             raw = F.linear(x.float(), self.gate.weight.float())                 # [B, T, E]
         scores = torch.sigmoid(raw)                                             # unbiased gate values, in (0, 1)
@@ -235,6 +241,8 @@ class MoEFFN(nn.Module):
     def _routed_grouped(self, flat_x, topk_idx, topk_weight):
         """CRITIQUE2 H5: sort by expert on the device, offsets by cumsum, three grouped GEMMs, weighted fp32 index_add. No host sync on CUDA (the bound is N)."""
         N, d = flat_x.shape; K = topk_idx.shape[-1]; E = self.cfg.num_experts; dev = flat_x.device
+        if N == 0:                                                               # review R-T12: no tokens, nothing to dispatch (the Triton kernel is not tested with N = 0)
+            return flat_x.new_zeros(0, d)
         tok = torch.arange(N, device=dev).repeat_interleave(K)
         exp, w = topk_idx.reshape(-1), topk_weight.reshape(-1)
         order = exp.argsort(stable=True)
@@ -259,6 +267,8 @@ class MoEFFN(nn.Module):
         """Torch path: sort assignments by expert, per-expert SwiGLU on its token group, weighted index_add. Reference for the fused path."""
         N, d = flat_x.shape
         K = topk_idx.shape[-1]
+        if N == 0:
+            return flat_x.new_zeros(0, d)
         tok = torch.arange(N, device=flat_x.device).repeat_interleave(K)
         exp, w = topk_idx.reshape(-1), topk_weight.reshape(-1)
         order = exp.argsort()
